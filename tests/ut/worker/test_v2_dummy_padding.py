@@ -287,6 +287,63 @@ def test_piecewise_dummy_uses_upstream_draft_budget(buffers, runner, fail, neste
     assert not recording
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "idle",
+        "profile",
+        "capture",
+        "warmup",
+        "prefill",
+        "eager",
+        "piecewise",
+        "no_draft",
+        "no_transfer",
+        "producer",
+        "both",
+        "no_pool",
+    ],
+)
+def test_hisparse_idle_graph_completion(runner, case):
+    """Only an idle HiSparse decode consumer needs the extra completion point."""
+    runner.compilation_config.cudagraph_mode = {
+        "eager": CUDAGraphMode.NONE,
+        "piecewise": CUDAGraphMode.PIECEWISE,
+    }.get(case, CUDAGraphMode.FULL_DECODE_ONLY)
+    runner.speculator = None if case == "no_draft" else object()
+    if case != "no_transfer":
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(
+            is_kv_consumer=case != "producer", is_kv_producer=case in ("producer", "both")
+        )
+    runner.vllm_config.attention_config = SimpleNamespace(hisparse_config=None if case == "no_pool" else {})
+    runner.eplb.idle_dummy_recording.side_effect = nullcontext
+    calls = []
+    stream = Mock()
+    stream.synchronize.side_effect = lambda: calls.append("complete")
+    result = (object(), object())
+
+    def run_batch(*args, **kwargs):
+        calls.append("target+draft")
+        return result
+
+    with (
+        patch.object(GPUModelRunner, "_dummy_run", side_effect=run_batch),
+        patch.object(runner, "_zero_null_block", side_effect=lambda: calls.append("clear")),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=case == "capture"),
+        patch.object(torch.npu, "current_stream", return_value=stream),
+    ):
+        out = runner._dummy_run(
+            6, uniform_decode=case != "prefill", is_profile=case == "profile", is_idle_dp=case != "warmup"
+        )
+    assert out is result
+    expected = ["target+draft"]
+    if case not in ("capture", "profile"):
+        expected.append("clear")
+    if case == "idle":
+        expected.append("complete")
+    assert calls == expected
+
+
 @pytest.mark.parametrize("num_tokens,uniform_decode", [(1, False), (1, True), (6, True), (16, False)])
 def test_profile_dummy_keeps_eager_layout(buffers, runner, num_tokens, uniform_decode):
     target = _make_graph_manager(buffers, CUDAGraphMode.PIECEWISE, runner.decode_query_len, 16)

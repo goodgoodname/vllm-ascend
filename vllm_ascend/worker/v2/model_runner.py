@@ -1520,6 +1520,20 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data(dump=False)
         if not is_profile and not torch.npu.is_current_stream_capturing():
             self._zero_null_block()
+            # Idle ranks have no sampled output to wait on before the next
+            # RPC reuses graph buffers. Finish the target, drafts and clear
+            # together, only on the receiving side of disaggregated decode.
+            if (
+                is_idle_dp
+                and uniform_decode
+                and self.speculator is not None
+                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+                and (transfer := self.vllm_config.kv_transfer_config) is not None
+                and transfer.is_kv_consumer
+                and not transfer.is_kv_producer
+                and self.vllm_config.attention_config.hisparse_config is not None
+            ):
+                torch.npu.current_stream().synchronize()
         return output
 
     def initialize_spec_cpu_length_sync(self) -> None:
